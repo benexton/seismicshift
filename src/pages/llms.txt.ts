@@ -35,7 +35,7 @@ Seismic Shift is a New Zealand earthquake protection technology company founded 
 
 - Founded: Christchurch, New Zealand
 - Operating regions: New Zealand, United States, Canada, Japan, Chile
-- Patents: FrontFoot™ - NZ Pat. No. 785618; PCT/IB2022/051714; WO2022/185174A1. Quake Defender - AU 2024904237
+- Patents: FrontFoot™ - NZ Pat. No. 785618; PCT/IB2022/051714; WO2022/185174A1. Quake Defender - AU 2024904237; PCT/IB2025/063094
 - Contact: info@seismicshift.nz
 - Website: https://www.seismicshift.nz
 

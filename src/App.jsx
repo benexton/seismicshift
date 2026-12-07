@@ -924,7 +924,7 @@ function App() {
               <p>Certain Seismic Shift products are protected by one or more claims of patents in the U.S. and elsewhere. This website page is provided to satisfy the virtual patent marking provisions of various jurisdictions, including the virtual patent marking provisions of the America Invents Act (35 U.S.C § 287) in the U.S. for the listed patents that are practiced by one or more of the identified products. The following listing of Seismic Shift products may not be all inclusive and Seismic Shift products not listed here may be protected by one or more patents. In addition, Seismic Shift may be the owner or licensee of additional patents and patent applications that are not listed here. Due to the dynamic nature of the patent process, the content of this list is updated from time to time but may not be up to date at the specific time that you visit this link.</p>
               <div className="space-y-2">
                 <p><span className="font-bold text-slate-700">FrontFoot™</span> May be covered by or may be for use under one or more of the following: N.Z. Pat. No. 785618, Patent Pending Application No. PCT/IB2022/051714, WO2022/185174A1.</p>
-                <p><span className="font-bold text-slate-700">Quake Defender</span> May be covered by or may be for use under one or more of the following: Australian Patent Pending Application No. 2024904237.</p>
+                <p><span className="font-bold text-slate-700">Quake Defender</span> May be covered by or may be for use under one or more of the following: Australian Patent Pending Application No. 2024904237, Patent Pending Application No. PCT/IB2025/063094.</p>
               </div>
             </div>
           </div>
