@@ -406,7 +406,10 @@ function CreateEventPanel({ onCreated }) {
         name: name.trim(),
         country: country || null,
         country_code: countryCode || null,
-        event_datetime: eventDatetime ? new Date(eventDatetime).toISOString() : null,
+        // The field holds UTC (USGS/GeoNet autofill and the edit form both fill it
+        // with toISOString). Parse it as UTC: without the 'Z' the browser reads it
+        // as local NZ time and every save moves the event 12-13 h earlier.
+        event_datetime: eventDatetime ? new Date(`${eventDatetime}Z`).toISOString() : null,
         epicentre_lat: latNum,
         epicentre_lng: lngNum,
         languages: langList.length ? langList : ['en'],
@@ -525,7 +528,7 @@ function CreateEventPanel({ onCreated }) {
           </div>
           <div><label>Country</label><input type="text" value={country} onChange={(e) => setCountry(e.target.value)} /></div>
           <div><label>Country code</label><input type="text" value={countryCode} onChange={(e) => setCountryCode(e.target.value)} placeholder="e.g. NZ" /></div>
-          <div><label>Event date/time</label><input type="datetime-local" value={eventDatetime} onChange={(e) => setEventDatetime(e.target.value)} /></div>
+          <div><label>Event date/time (UTC)</label><input type="datetime-local" value={eventDatetime} onChange={(e) => setEventDatetime(e.target.value)} /></div>
           <div><label>Epicentre latitude</label><input type="number" step="0.0001" value={lat} onChange={(e) => setLat(e.target.value)} /></div>
           <div><label>Epicentre longitude</label><input type="number" step="0.0001" value={lng} onChange={(e) => setLng(e.target.value)} /></div>
           <div><label>Magnitude (Mw)</label><input type="number" step="0.1" value={magnitude} onChange={(e) => setMagnitude(e.target.value)} /></div>
@@ -869,7 +872,10 @@ function EditEventPanel({ event, onClose, onSaved }) {
         name: name.trim(),
         country: country || null,
         country_code: countryCode || null,
-        event_datetime: eventDatetime ? new Date(eventDatetime).toISOString() : null,
+        // The field holds UTC (USGS/GeoNet autofill and the edit form both fill it
+        // with toISOString). Parse it as UTC: without the 'Z' the browser reads it
+        // as local NZ time and every save moves the event 12-13 h earlier.
+        event_datetime: eventDatetime ? new Date(`${eventDatetime}Z`).toISOString() : null,
         epicentre_lat: latNum,
         epicentre_lng: lngNum,
         languages: langList.length ? langList : ['en'],
@@ -966,7 +972,7 @@ function EditEventPanel({ event, onClose, onSaved }) {
               </div>
               <div><label>Country</label><input type="text" value={country} onChange={(e) => setCountry(e.target.value)} /></div>
               <div><label>Country code</label><input type="text" value={countryCode} onChange={(e) => setCountryCode(e.target.value)} placeholder="e.g. NZ" /></div>
-              <div><label>Event date/time</label><input type="datetime-local" value={eventDatetime} onChange={(e) => setEventDatetime(e.target.value)} /></div>
+              <div><label>Event date/time (UTC)</label><input type="datetime-local" value={eventDatetime} onChange={(e) => setEventDatetime(e.target.value)} /></div>
               <div><label>Epicentre latitude</label><input type="number" step="0.0001" value={lat} onChange={(e) => setLat(e.target.value)} /></div>
               <div><label>Epicentre longitude</label><input type="number" step="0.0001" value={lng} onChange={(e) => setLng(e.target.value)} /></div>
               <div><label>Magnitude (Mw)</label><input type="number" step="0.1" value={magnitude} onChange={(e) => setMagnitude(e.target.value)} disabled={!metaLoaded} /></div>
