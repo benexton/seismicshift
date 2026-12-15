@@ -24,6 +24,8 @@ import {
   ch0,
   floorHeightCoeff,
   partShape,
+  partForceC,
+  floorDemand,
 } from '../lib/qdSizing'
 // Noto Sans for the summary PDF: the built-in PDF fonts can't draw μ, φ, Δ or θ.
 import regularFontUrl from '../assets/fonts/NotoSans-Regular.ttf?url'
@@ -90,7 +92,7 @@ const TERMS = [
     ['S,p', 'Structural performance factor, NZS 3404 Cl 12.2.2.1.'],
     ['S,p,DDBD', 'Factor on the demand spectrum for the displacement-based checks, (1 + S,p) / 2 (Marriott 2018).'],
     ['k,dm', 'NZS 1170.5 Cl 7.3 drift modification factor.'],
-    ['Floor spectrum', 'NZS 1170.5 Section 8 spectrum for a part: C,p(T) = C(0) × C,Hi × C,i(T), with C(0) = C,h(0) × Z × R. Used in place of the site spectrum when the braced structure sits on a stiffer structure below, such as a podium. Capped at 3.6 g (F,ph ≤ 3.6 W,p, cl 8.5.1).'],
+    ['Floor spectrum', 'NZS 1170.5 Section 8 spectrum for a part: C,p(T) = C(0) × C,Hi × C,i(T), with C(0) = C,h(0) × Z × R. Used in place of the site spectrum when the braced structure sits on a stiffer structure below, such as a podium. Capped at 3.6 g (F,ph ≤ 3.6 W,p, cl 8.5.1). For the QD checks the displacement is held at its peak from about 1.17 s, where the C,i shape would otherwise give a softer structure less displacement.'],
     ['C,Hi', 'NZS 1170.5 cl 8.3 floor height coefficient, from h,i (height of the attachment above the structural base) and h,n (height to the uppermost seismic weight).'],
     ['C,i(T)', 'NZS 1170.5 cl 8.4 part spectral shape coefficient: 2.0 up to 0.75 s, falling to 0.5 at 1.5 s.'],
     ['C,ph', 'NZS 1170.5 Table 8.2 part response factor: 1.0 at μ,p = 1.0, 0.85 at 1.25, 0.55 at 2.0 and 0.45 from 3.0. Used for the brace-alone comparison; the QD checks take the QD damping instead.'],
@@ -266,7 +268,7 @@ const SPECTRUM_OPTIONS = [
 const SPECTRUM_LABEL = Object.fromEntries(SPECTRUM_OPTIONS)
 const SPECTRUM_HELP = {
   site: 'For a structure on the ground.',
-  floor: 'For a braced structure on a stiffer structure below, such as a storey on a concrete podium: C,p(T) = C(0) C,Hi C,i(T). The QD checks take the QD damping on this spectrum, with no C,ph and no S,p at SLS. The spectrum is capped at 3.6 g (cl 8.5.1).',
+  floor: 'For a braced structure on a stiffer structure below, such as a storey on a concrete podium: C,p(T) = C(0) C,Hi C,i(T). The QD checks take the QD damping on this spectrum, with no C,ph and no S,p at SLS. The spectrum is capped at 3.6 g (cl 8.5.1), and its displacement is held at its peak from about 1.17 s (see the note under the ADRS).',
 }
 // QDs per brace: one, or one at each end in series.
 const DEVICES_OPTIONS = [
@@ -342,7 +344,7 @@ function equivalentMu(x, input) {
   // Floor spectrum: the part response factor that gives the ULS base shear, C,ph,eq = V/W ÷ C,p(T,e), and the part
   // ductility mu,p it reads to in NZS 1170.5 Table 8.2 (linear between the tabulated values).
   if (isFloorSpectrum(input)) {
-    const Cph = x.uls.Sa / hazardC(input)(x.Te)
+    const Cph = x.uls.Sa / partForceC(input, input.R)(x.Te)
     if (!(Cph < 1)) return { floor: true, Cph, elastic: true }
     if (Cph < 0.45) return { floor: true, Cph, mu: Infinity }
     const pts = [[1, 1], [1.25, 0.85], [2, 0.55], [3, 0.45]]
@@ -371,6 +373,14 @@ const muEqText = (q) => (!q ? '-' : q.elastic ? 'elastic' : Number.isFinite(q.mu
 const muEqBasis = (q) => (!q ? '' : q.floor ? `part, C,ph,eq ${f(q.Cph, 2)}` : `force-based, S,p ${q.Sp}`)
 // The note under the sizes table: which ductility is which, as a recommendation.
 const muNote = (input) => (isFloorSpectrum(input) ? MU_NOTE_FLOOR : MU_NOTE)
+// Why the ADRS looks different on the floor spectrum, under the chart. Numbers from the engine's floor demand.
+function floorAdrsNote(input, braceName) {
+  const fd = floorDemand(input, input.R)
+  const plateau = fd.C(0.3)
+  const start = `On the floor spectrum this chart looks different from the familiar site-spectrum ADRS, where the spectrum runs along its plateau and then curves away, with the displacement growing as the period gets longer. The NZS 1170.5 Section 8 floor spectrum has its own plateau, C,p = ${f(plateau, 3)} g here before S,p and damping (2.0 × C(0) C,Hi${plateau >= FPH_CAP ? ', capped at 3.6 g' : ''}), and it ends at 0.75 s.`
+  if (!Number.isFinite(fd.Tn)) return `${start} Here the 3.6 g cap covers the whole spectrum, so it is flat at every period.`
+  return `${start} From there C,i(T) drops steeply to 0.5 at 1.5 s: so steeply that from ${f(fd.Tn, 2)} s the displacement it implies gets smaller as the period gets longer, and each curve would bend back on itself. A softer structure should not get less displacement, so we hold the displacement at its peak, the vertical drop in each curve, until the C,i = 0.5 branch catches up at ${f(fd.Tstar, 2)} s. Beyond that C,i is constant, so the curves run flat to the right while the displacement keeps growing. The Section 8 shape is written for part forces; holding the peak is conservative for these displacement checks, and the ${braceName}-alone comparison keeps the code part forces.`
+}
 const MU_NOTE_FLOOR = 'μ is the displacement ductility at the ULS performance point, Δ,PP ÷ Δ,y, the measure NZS 3404 Table 12.2.4 uses for the ductility category; Category 2 (S,p = 0.7) needs it above 1.25. On the floor spectrum, μ,eq is the part ductility μ,p that gives the same ULS base shear through the part response factor: C,ph,eq = V/W at the ULS point ÷ C,p(T,e), read back through NZS 1170.5 Table 8.2 (linear between the tabulated values). The two differ because the QD keeps gaining force after it slips, so we recommend basing the capacity design of the load path on F,max rather than C,p C,ph.'
 const MU_NOTE ='μ is the displacement ductility at the ULS performance point, Δ,PP ÷ Δ,y, the measure NZS 3404 Table 12.2.4 uses for the ductility category; Category 2 (S,p = 0.7) needs it above 1.25. μ,eq is the equivalent ductility for a force-based check: the μ that gives the same ULS base shear in C,d = C(T) S,p ÷ k,μ (NZS 1170.5 cl 5.2.1.1), with S,p from NZS 3404 cl 12.2.2.1 for the ductility category (0.7 for Category 2). The two differ because the QD keeps gaining force after it slips, so we recommend basing the capacity design of the load path on F,max rather than C,d.'
 
@@ -1047,7 +1057,7 @@ function basisRows(B, inp) {
       ['Floor spectrum C(0) = C,h(0) Z R (NZS 1170.5 cl 8.2)', `${f(ch0(inp.soil) * inp.Z * inp.R, 3)} g`],
       [`Floor height coefficient C,Hi, h,i ${f(inp.hi, 1)} m in h,n ${f(inp.hn, 1)} m (cl 8.3)`, f(floorHeightCoeff(inp.hi, inp.hn), 3)],
       ['Part spectral shape C,i(T,e) (cl 8.4)', f(partShape(inp.Te), 2)],
-      ['Elastic ULS floor spectrum at T,e, C,p(T,e)', `${f(B.Ce, 3)} g`],
+      ['Elastic ULS floor spectrum at T,e, C,p(T,e)', `${f(partForceC(inp, inp.R)(inp.Te), 3)} g`],
     ] : []),
     ...(roof ? [
       [`Γ, participation factor at the peak of the roof bracing, ${inp.panels} equal panels`, f(B.gam, 3)],
@@ -1799,6 +1809,7 @@ function workingEquations(P, input) {
       [`C(T) ≤ ${f(FPH_CAP, 1)} g`, 'F,ph ≤ 3.6 W,p (cl 8.5.1); CALS takes λ × the capped spectrum.'],
       ['No C,ph', 'The QD ductility is in the damping η(ξ), so the part response factor is not applied as well.'],
       ['No S,p at SLS', 'The SLS demand on the floor spectrum is not reduced by S,p; ULS and CALS keep the S,p factor of the option chosen.'],
+      ['C(T) = C(T,n) × (T,n ÷ T)² from T,n to T*', 'Held displacement: C,i falls so steeply that C T², and so S,d, peaks at T,n = 7/6 s and then falls. The QD demand holds the peak displacement until the C,i = 0.5 branch catches up at T* = 1.78 s (T,n moves later where the 3.6 g cap reaches the falling branch). The brace-alone forces keep the code C,p.'],
     ]]] : []),
   ]
 }
@@ -1853,6 +1864,7 @@ function PerformancePoints({ s, input }) {
       <div className="max-w-3xl">
         <AdrsChart s={s} input={input} />
       </div>
+      {isFloorSpectrum(input) && <Note>{floorAdrsNote(input, P.set.braceName)}</Note>}
       <Table className="mt-5" head={['Performance point', 'Δ mm', s.devices === 2 ? 'δ each mm' : 'δ mm', 'Brace kN', 'V/W', 'T,eff s', 'ξ,eff']}>
         {pp(s.sls, s.sls.locked ? 'SLS (QD locked)' : 'SLS (QD slipping)')}
         {pp(u, 'ULS')}
