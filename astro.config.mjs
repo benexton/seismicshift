@@ -54,7 +54,8 @@ export default defineConfig({
         !page.includes('/erp/public-preview/') &&
         !page.includes('/erp/codes/') &&
         !page.endsWith('/erp/') &&
-        !page.endsWith('/walk/'), // unlinked - reachable by direct URL only, like public/survive-or-thrive
+        !page.endsWith('/walk/') && // unlinked - reachable by direct URL only, like public/survive-or-thrive
+        !page.endsWith('/quake-defender/sizing-calculator-qd65/'), // unlinked, sent to engineers by URL
     }),
   ],
   vite: {

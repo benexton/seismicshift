@@ -13,11 +13,17 @@ import {
   eta,
   sd,
   spFactor,
-  SP_SLS,
+  spSLS,
+  FPH_CAP,
   DRIFT_LIMIT,
   hazardC,
   hazardCs,
   kMu,
+  devicesOf,
+  isFloorSpectrum,
+  ch0,
+  floorHeightCoeff,
+  partShape,
 } from '../lib/qdSizing'
 // Noto Sans for the summary PDF: the built-in PDF fonts can't draw μ, φ, Δ or θ.
 import regularFontUrl from '../assets/fonts/NotoSans-Regular.ttf?url'
@@ -84,7 +90,11 @@ const TERMS = [
     ['S,p', 'Structural performance factor, NZS 3404 Cl 12.2.2.1.'],
     ['S,p,DDBD', 'Factor on the demand spectrum for the displacement-based checks, (1 + S,p) / 2 (Marriott 2018).'],
     ['k,dm', 'NZS 1170.5 Cl 7.3 drift modification factor.'],
-    ['ADRS', 'Acceleration-displacement response spectrum: V/W against Δ, with the demand spectra and the capacity curve on the same axes.'],
+    ['Floor spectrum', 'NZS 1170.5 Section 8 spectrum for a part: C,p(T) = C(0) × C,Hi × C,i(T), with C(0) = C,h(0) × Z × R. Used in place of the site spectrum when the braced structure sits on a stiffer structure below, such as a podium. Capped at 3.6 g (F,ph ≤ 3.6 W,p, cl 8.5.1).'],
+    ['C,Hi', 'NZS 1170.5 cl 8.3 floor height coefficient, from h,i (height of the attachment above the structural base) and h,n (height to the uppermost seismic weight).'],
+    ['C,i(T)', 'NZS 1170.5 cl 8.4 part spectral shape coefficient: 2.0 up to 0.75 s, falling to 0.5 at 1.5 s.'],
+    ['C,ph', 'NZS 1170.5 Table 8.2 part response factor: 1.0 at μ,p = 1.0, 0.85 at 1.25, 0.55 at 2.0 and 0.45 from 3.0. Used for the brace-alone comparison; the QD checks take the QD damping instead.'],
+    ['ADRS','Acceleration-displacement response spectrum: V/W against Δ, with the demand spectra and the capacity curve on the same axes.'],
   ]],
   ['DonoBrace', [
     ['SRF', "DonoBrace stiffness reduction factor, from DonoBrace's design guidance. It reduces the bar's axial stiffness in the model: k,rod = SRF × A × E/L. This page uses DB15 0.8, DB20 0.6 and DB25 0.5. Displacements use the SRF stiffness; the DonoBrace-alone comparison takes its period from the full bar area."],
@@ -98,7 +108,8 @@ const TERMS = [
     ['F,residual', 'Nominal force at the end of the return curve, where the QD relocks.'],
     ['F,max', 'Upper-bound QD force (UBH at δ,stop), for capacity design of the load path.'],
     ['Nominal, LBH, UBH', 'The nominal loop, and the upper- and lower-bound loops with the friction increased or reduced by 0.1 F,slip.'],
-    ['δ', 'QD axial deformation.'],
+    ['Pair', 'Two QDs per brace, one at each end, in series: both carry the brace force and their travel adds. Checked at nominal, and with one device at LBH or UBH and the other at nominal, when the weaker device runs ahead.'],
+    ['δ', 'QD axial deformation, of each device where there are two per brace.'],
     ['δ,ULS', 'Maximum QD deformation at ULS: 33 mm = δ,stop / 1.5.'],
     ['δ,stop', 'QD deformation at the hard stop (50 mm); may be reached at CALS, not at ULS.'],
     ['k,0', 'QD activation stiffness, F,slip / δ,slip.'],
@@ -136,14 +147,7 @@ const TERMS_QD65 = TERMS.map(([group, rows]) => {
       return [t, d]
     })]
   }
-  return [group, rows
-    .filter(([t]) => t !== 'Rayleigh period' && t !== 'Γ' && t !== 'μ,eq')
-    .map(([t, d]) => {
-      if (t === 'T,e') return [t, 'Elastic period of the ReidBrace-only model (no QD).']
-      if (t === 'θ') return [t, 'Brace angle to the direction of loading.']
-      if (t === 'Δ') return [t, 'Displacement of the deformation-control coordinate (the roof).']
-      return [t, d]
-    })]
+  return [group, rows.map(([t, d]) => (t === 'T,e' ? [t, 'Elastic period of the ReidBrace-only model (no QD).'] : [t, d]))]
 })
 
 function TermsButton({ onOpen }) {
@@ -220,6 +224,8 @@ const NUMERIC = {
   Z: { label: 'Hazard factor Z', min: 0.05 },
   R: { label: 'Return period factor R,u', min: 0.1 },
   faultD: { label: 'Distance to nearest major fault D (km)', min: 0, help: 'Shortest distance to a fault in NZS 1170.5 Table 3.6 (Alpine, Wellington, Wairarapa and others). Over 20 km means not near-fault. Within 20 km is outside the Quake Defender methodology; contact Seismic Shift.' },
+  hi: { label: 'Height of the attachment h,i (m)', min: 0, help: 'Height of the floor the braced structure sits on, above the structural base (NZS 1170.5 cl 8.3).' },
+  hn: { label: 'Building height h,n (m)', min: 0.5, help: 'From the structural base to the uppermost seismic weight or mass (NZS 1170.5 cl 8.3).' },
   wind: { label: 'ULS wind force in the critical brace (kN)', min: 0 },
   Sp: { label: 'S,p at ULS', min: 0.5, max: 1, help: 'NZS 3404 Cl 12.2.2.1' },
   Rs: { label: 'SLS return period factor R,s', min: 0.1 },
@@ -252,6 +258,27 @@ const SOIL_OPTIONS = [
   ['E', 'E'],
 ]
 
+// Demand spectrum: the site spectrum, or the NZS 1170.5 Section 8 floor spectrum for a braced structure that is a part.
+const SPECTRUM_OPTIONS = [
+  ['site', 'Site spectrum (NZS 1170.5 Section 3)'],
+  ['floor', 'Floor spectrum, as a part (Section 8)'],
+]
+const SPECTRUM_LABEL = Object.fromEntries(SPECTRUM_OPTIONS)
+const SPECTRUM_HELP = {
+  site: 'For a structure on the ground.',
+  floor: 'For a braced structure on a stiffer structure below, such as a storey on a concrete podium: C,p(T) = C(0) C,Hi C,i(T). The QD checks take the QD damping on this spectrum, with no C,ph and no S,p at SLS. The spectrum is capped at 3.6 g (cl 8.5.1).',
+}
+// QDs per brace: one, or one at each end in series.
+const DEVICES_OPTIONS = [
+  ['1', 'One per brace (default)'],
+  ['2', 'Two per brace, one at each end'],
+]
+const DEVICES_HELP = {
+  1: 'One QD in each brace with QD.',
+  2: 'Both QDs carry the brace force, so the travel adds: twice the stroke for the same brace. The pair is also checked with one device at LBH or UBH and the other at nominal.',
+}
+const pairText = (n) => (n === 2 ? 'Two per brace, one at each end' : 'One per brace')
+
 // Methodology V26.10 page 2. T01 to T05 have QD in the wall bracing and calculate the same way. T06 has QD in the
 // end panels of the roof bracing: the engine converts the peak roof displacement to an equivalent single mass.
 const OUT_OF_SCOPE_TEXT = 'Currently out of scope of this web calculator - contact Seismic Shift.'
@@ -276,9 +303,10 @@ const TYPOLOGY_DRAWING = {
   T06: { caption: 'QD in the end panels of the roof bracing.', size: [753, 434] },
 }
 const typologyImage = (t) => `/images/quake-defender/typologies/${t}.png`
-const typologyKey = (t) => `Methodology page 2. Red: Quake Defender. Blue: DonoBrace + Quake Defender. Dashed: bracing without QD.${t === 'T06' ? ' Grey panels: precast concrete wall.' : ''}`
+const typologyKey = (t, P) => `Methodology page 2. Red: Quake Defender. Blue: ${P.set.braceName} + Quake Defender. Dashed: bracing without QD.${t === 'T06' ? ' Grey panels: precast concrete wall.' : ''}`
 
 function TypologyFigure({ typology }) {
+  const P = useProduct()
   const d = TYPOLOGY_DRAWING[typology]
   if (!d) return null
   return (
@@ -291,7 +319,7 @@ function TypologyFigure({ typology }) {
         decoding="async"
         className="w-full h-auto rounded-xl border border-slate-100 bg-white p-2"
       />
-      <figcaption className="text-xs text-slate-400 leading-relaxed mt-1.5">{typologyKey(typology)}</figcaption>
+      <figcaption className="text-xs text-slate-400 leading-relaxed mt-1.5">{typologyKey(typology, P)}</figcaption>
     </figure>
   )
 }
@@ -311,6 +339,18 @@ function aloneHint(r, P, size) {
 // point. It differs from the displacement ductility because the QD keeps gaining force after it slips.
 function equivalentMu(x, input) {
   if (!x.uls) return null
+  // Floor spectrum: the part response factor that gives the ULS base shear, C,ph,eq = V/W ÷ C,p(T,e), and the part
+  // ductility mu,p it reads to in NZS 1170.5 Table 8.2 (linear between the tabulated values).
+  if (isFloorSpectrum(input)) {
+    const Cph = x.uls.Sa / hazardC(input)(x.Te)
+    if (!(Cph < 1)) return { floor: true, Cph, elastic: true }
+    if (Cph < 0.45) return { floor: true, Cph, mu: Infinity }
+    const pts = [[1, 1], [1.25, 0.85], [2, 0.55], [3, 0.45]]
+    const i = pts.findIndex(([, c]) => c <= Cph)
+    const [m0, c0] = pts[i - 1]
+    const [m1, c1] = pts[i]
+    return { floor: true, Cph, mu: m0 + ((m1 - m0) * (c0 - Cph)) / (c0 - c1) }
+  }
   // S,p for a force-based check: NZS 3404 cl 12.2.2.1 by ductility category (Table 12.2.4, from the displacement
   // ductility): 0.7 for Categories 1 and 2 (above 1.25), 0.9 for Categories 3 and 4.
   const Sp = x.uls.mu > 1.25 ? 0.7 : 0.9
@@ -326,12 +366,16 @@ function equivalentMu(x, input) {
   }
   return { mu: (lo + hi) / 2, Sp }
 }
-const muEqText = (q) => (!q ? '-' : q.elastic ? 'elastic' : Number.isFinite(q.mu) ? f(q.mu, 2) : '> 20')
-// The note under the sizes table (main calculator): which ductility is which, as a recommendation.
-const MU_NOTE = 'μ is the displacement ductility at the ULS performance point, Δ,PP ÷ Δ,y, the measure NZS 3404 Table 12.2.4 uses for the ductility category; Category 2 (S,p = 0.7) needs it above 1.25. μ,eq is the equivalent ductility for a force-based check: the μ that gives the same ULS base shear in C,d = C(T) S,p ÷ k,μ (NZS 1170.5 cl 5.2.1.1), with S,p from NZS 3404 cl 12.2.2.1 for the ductility category (0.7 for Category 2). The two differ because the QD keeps gaining force after it slips, so we recommend basing the capacity design of the load path on F,max rather than C,d.'
+const muEqText = (q) => (!q ? '-' : q.elastic ? 'elastic' : Number.isFinite(q.mu) ? f(q.mu, 2) : q.floor ? '> 3' : '> 20')
+// The basis under a mu,eq value.
+const muEqBasis = (q) => (!q ? '' : q.floor ? `part, C,ph,eq ${f(q.Cph, 2)}` : `force-based, S,p ${q.Sp}`)
+// The note under the sizes table: which ductility is which, as a recommendation.
+const muNote = (input) => (isFloorSpectrum(input) ? MU_NOTE_FLOOR : MU_NOTE)
+const MU_NOTE_FLOOR = 'μ is the displacement ductility at the ULS performance point, Δ,PP ÷ Δ,y, the measure NZS 3404 Table 12.2.4 uses for the ductility category; Category 2 (S,p = 0.7) needs it above 1.25. On the floor spectrum, μ,eq is the part ductility μ,p that gives the same ULS base shear through the part response factor: C,ph,eq = V/W at the ULS point ÷ C,p(T,e), read back through NZS 1170.5 Table 8.2 (linear between the tabulated values). The two differ because the QD keeps gaining force after it slips, so we recommend basing the capacity design of the load path on F,max rather than C,p C,ph.'
+const MU_NOTE ='μ is the displacement ductility at the ULS performance point, Δ,PP ÷ Δ,y, the measure NZS 3404 Table 12.2.4 uses for the ductility category; Category 2 (S,p = 0.7) needs it above 1.25. μ,eq is the equivalent ductility for a force-based check: the μ that gives the same ULS base shear in C,d = C(T) S,p ÷ k,μ (NZS 1170.5 cl 5.2.1.1), with S,p from NZS 3404 cl 12.2.2.1 for the ductility category (0.7 for Category 2). The two differ because the QD keeps gaining force after it slips, so we recommend basing the capacity design of the load path on F,max rather than C,d.'
 
 const TE_HELP = 'From your model, in this direction, with the braces tension-only. A modal analysis can sometimes keep both diagonals of each X working: if so, remove the compression diagonals, or use the period the 0.1g case implies (under your model).'
-// The three results read from the 0.1g case, labelled as such (main calculator; the QD65 page keeps NUMERIC's).
+// The three results read from the 0.1g case, labelled as such.
 const CASE_FIELD = {
   Fe: { label: 'Critical brace force in the 0.1g case (kN)' },
   ee: { label: 'Critical brace axial elongation in the 0.1g case (mm)' },
@@ -342,19 +386,19 @@ const ROOF_FIELD = {
   De: { label: 'Peak roof displacement in the 0.1g case (mm)', help: 'At the point of peak displacement of the roof bracing, usually mid-span.' },
 }
 
-// The label a field shows on this page: the 0.1g-case and T06 wording on the main calculator.
-function fieldLabel(key, form, P) {
+// The label a field shows: the 0.1g-case and T06 wording.
+function fieldLabel(key, form) {
   if (key === 'soil') return 'Site subsoil class'
-  return (!isRb(P) && isRoofBracing(form) && ROOF_FIELD[key]?.label) || (!isRb(P) && CASE_FIELD[key]?.label) || NUMERIC[key].label
+  return (isRoofBracing(form) && ROOF_FIELD[key]?.label) || CASE_FIELD[key]?.label || NUMERIC[key].label
 }
-const FIELD_ORDER = ['braceLength', 'angle', 'Te', 'Fe', 'ee', 'De', 'pShare', 'h', 'panels', 'Z', 'soil', 'R', 'faultD', 'wind', 'Sp', 'Rs', 'lamC', 'kdm']
-// Building values from the worked example, cleared when T06 is selected (the example is a T01 wall bay). Fields the
-// user has edited are kept; Load worked example puts the rest back.
-const T06_CLEARS = ['angle', 'Te', 'Fe', 'ee', 'De', 'panels', 'h', 'wind', 'Z', 'soil', 'R', 'faultD']
+const FIELD_ORDER = ['braceLength', 'angle', 'Te', 'Fe', 'ee', 'De', 'pShare', 'h', 'panels', 'Z', 'soil', 'R', 'faultD', 'hi', 'hn', 'wind', 'Sp', 'Rs', 'lamC', 'kdm']
+// Building values from the example, cleared when T06 is selected (the examples are wall bracing). Fields the user has
+// edited are kept; loading the example puts the rest back. Only the fields this product's form has are cleared.
+const T06_CLEARS = ['braceLength', 'angle', 'Te', 'Fe', 'ee', 'De', 'panels', 'h', 'wind', 'Z', 'soil', 'R', 'faultD']
 
-const sizeOptions = (P) => [
+const sizeOptions = (P, n) => [
   ['auto', 'Smallest size that passes'],
-  ...P.set.sizes.map((s) => [s, labelOf(P, s)]),
+  ...P.set.sizes.map((s) => [s, labelOf(P, s, n)]),
 ]
 
 function exampleForm(P) {
@@ -362,10 +406,12 @@ function exampleForm(P) {
   for (const [k, v] of Object.entries(P.example)) {
     form[k] = typeof v === 'number' ? String(k === 'pShare' ? v * 100 : v) : v
   }
-  if (!isRb(P)) {
-    form.typology ??= 'T01'
-    form.panels ??= ''
-  }
+  form.typology ??= 'T01'
+  form.panels ??= ''
+  form.devices ??= '1'
+  form.spectrum ??= 'site'
+  form.hi ??= ''
+  form.hn ??= ''
   return form
 }
 
@@ -388,6 +434,8 @@ function parseForm(form) {
     if (!(key in form)) continue
     // The panel count is T06 only; ignore it (and any stale value) for the other typologies.
     if (key === 'panels' && !isRoofBracing(form)) { delete input.panels; continue }
+    // h,i and h,n are for the floor spectrum only.
+    if ((key === 'hi' || key === 'hn') && !isFloorSpectrum(form)) { delete input[key]; continue }
     // S,p is hidden (and unused) with the S,p = 1.0 option, so don't let a stale
     // invalid value there block the result.
     const skip = key === 'Sp' && form.spMethod === 'unity'
@@ -400,6 +448,7 @@ function parseForm(form) {
   if ('soil' in form && !form.soil) pending.push('soil')
   pending.sort((a, b) => FIELD_ORDER.indexOf(a) - FIELD_ORDER.indexOf(b))
   input.pShare = input.pShare / 100
+  input.devices = devicesOf({ devices: Number(form.devices) })
   return { input, errors, pending, ok: Object.keys(errors).length === 0 && pending.length === 0 }
 }
 
@@ -420,7 +469,9 @@ const f = (x, d = 1) =>
     ? '-'
     : Number(x).toLocaleString('en-NZ', { minimumFractionDigits: d, maximumFractionDigits: d })
 const pct = (x, d = 1) => (x == null || !Number.isFinite(x) ? '-' : `${f(x * 100, d)}%`)
-const labelOf = (P, s) => `${s} + ${P.set.qd[s].brace}`
+const labelOf = (P, s, n = 1) => `${n === 2 ? '2 × ' : ''}${s} + ${P.set.qd[s].brace}`
+// QD travel of one device: the backbone's dqd is the total over the devices in series.
+const each = (s, dqd) => dqd / s.devices
 
 function niceStep(span, target) {
   const raw = span / target
@@ -588,8 +639,9 @@ function Group({ title, intro, children }) {
 function Inputs({ form, errors, onChange, onSize, onSpMethod }) {
   const P = useProduct()
   const rb = isRb(P)
-  const roof = !rb && isRoofBracing(form)
-  const over = (name) => ({ ...(name === 'Te' && !rb ? { help: TE_HELP } : {}), ...(!rb ? CASE_FIELD[name] : {}), ...(roof ? ROOF_FIELD[name] : {}) })
+  const roof = isRoofBracing(form)
+  const floor = isFloorSpectrum(form)
+  const over = (name) => ({ ...(name === 'Te' ? { help: TE_HELP } : {}), ...CASE_FIELD[name], ...(roof ? ROOF_FIELD[name] : {}) })
   const numberField = (name) => (
     <NumberField name={name} value={form[name]} error={errors[name]} onChange={onChange} {...over(name)} />
   )
@@ -601,18 +653,16 @@ function Inputs({ form, errors, onChange, onSize, onSpMethod }) {
           ? 'A model of the building with RB16 ReidBrace only (no QD), with the ReidBrace equivalent modulus E,eq applied to the braces.'
           : 'A model of the building with DonoBrace only (no QD), DonoBrace stiffness reduction factor applied.'}
       >
-        {!rb && (
-          <SelectField
-            name="typology"
-            text="Typology (methodology page 2)"
-            value={form.typology}
-            options={TYPOLOGY_OPTIONS.map(([k, l]) => [k, l])}
-            help={TYPOLOGY_HELP[form.typology]}
-            helpClass={OUT_OF_SCOPE_TYPOLOGY.has(form.typology) ? 'text-red-600 font-bold' : 'text-slate-400'}
-            onChange={onChange}
-          />
-        )}
-        {!rb && <TypologyFigure typology={form.typology} />}
+        <SelectField
+          name="typology"
+          text="Typology (methodology page 2)"
+          value={form.typology}
+          options={TYPOLOGY_OPTIONS.map(([k, l]) => [k, l])}
+          help={TYPOLOGY_HELP[form.typology]}
+          helpClass={OUT_OF_SCOPE_TYPOLOGY.has(form.typology) ? 'text-red-600 font-bold' : 'text-slate-400'}
+          onChange={onChange}
+        />
+        <TypologyFigure typology={form.typology} />
         {rb ? (
           numberField('braceLength')
         ) : (
@@ -631,12 +681,23 @@ function Inputs({ form, errors, onChange, onSize, onSpMethod }) {
       <Group
         title="Elastic 0.1g equivalent static case"
         intro={roof
-          ? `Apply a static lateral load of 0.1 × the seismic weight in this direction (the same seismic weight as the mass behind T,e), with the braces tension-only and ${rb ? 'the ReidBrace E,eq' : 'the DonoBrace SRF'} applied. Read all three results from that case: the force and axial elongation of the critical brace, in an end panel of the roof bracing where the QD goes, and the peak displacement of the roof bracing. QD is assumed in every end-panel brace, all the same size.${rb ? '' : ` ${SYMMETRY_NOTE}`}`
-          : `Apply a static lateral load of 0.1 × the seismic weight in this direction (the same seismic weight as the mass behind T,e), with the braces tension-only and ${rb ? 'the ReidBrace E,eq' : 'the DonoBrace SRF'} applied. Read all three results from that case. Enter the force and axial elongation of one brace only, the critical one, however many braces are on the line: the roof displacement accounts for the rest. Where a braced line has more than one bay, QD is assumed in every bay of that line, all the same size.${rb ? '' : ` ${SYMMETRY_NOTE}`}`}
+          ? `Apply a static lateral load of 0.1 × the seismic weight in this direction (the same seismic weight as the mass behind T,e), with the braces tension-only and ${rb ? 'the ReidBrace E,eq' : 'the DonoBrace SRF'} applied. Read all three results from that case: the force and axial elongation of the critical brace, in an end panel of the roof bracing where the QD goes, and the peak displacement of the roof bracing. QD is assumed in every end-panel brace, all the same size. ${SYMMETRY_NOTE}`
+          : `Apply a static lateral load of 0.1 × the seismic weight in this direction (the same seismic weight as the mass behind T,e), with the braces tension-only and ${rb ? 'the ReidBrace E,eq' : 'the DonoBrace SRF'} applied. Read all three results from that case. Enter the force and axial elongation of one brace only, the critical one, however many braces are on the line: the roof displacement accounts for the rest. Where a braced line has more than one bay, QD is assumed in every bay of that line, all the same size. ${SYMMETRY_NOTE}`}
       >
         {numberField('Fe')}
         {numberField('ee')}
         {numberField('De')}
+      </Group>
+
+      <Group title="Quake Defenders per brace">
+        <SelectField
+          name="devices"
+          text="QDs in each brace with QD"
+          value={form.devices}
+          options={DEVICES_OPTIONS}
+          help={DEVICES_HELP[form.devices]}
+          onChange={onChange}
+        />
       </Group>
 
       <Group title="Building">
@@ -659,6 +720,16 @@ function Inputs({ form, errors, onChange, onSize, onSpMethod }) {
         />
         {numberField('R')}
         {numberField('faultD')}
+        <SelectField
+          name="spectrum"
+          text="Demand spectrum"
+          value={form.spectrum}
+          options={SPECTRUM_OPTIONS}
+          help={SPECTRUM_HELP[form.spectrum]}
+          onChange={onChange}
+        />
+        {floor && numberField('hi')}
+        {floor && numberField('hn')}
         {numberField('wind')}
       </Group>
 
@@ -689,7 +760,7 @@ function Inputs({ form, errors, onChange, onSize, onSpMethod }) {
 
       {multiSize(P) && <Group title="Show results for">
         <div className="flex flex-wrap gap-2" role="group" aria-label="Show results for">
-          {sizeOptions(P).map(([v, l]) => (
+          {sizeOptions(P, devicesOf({ devices: Number(form.devices) })).map(([v, l]) => (
             <button
               key={v}
               type="button"
@@ -751,7 +822,7 @@ function LoopChart({ s }) {
       <svg
         viewBox={`0 0 ${W} ${H}`}
         role="img"
-        aria-label={`${s.size} force against QD deformation: nominal loop with lower and upper bound loops, and the SLS, ULS and CALS points`}
+        aria-label={`${s.size} force against QD deformation${s.devices === 2 ? ' of each device' : ''}: nominal loop with lower and upper bound loops, and the SLS, ULS and CALS points`}
         className="w-full h-auto block"
       >
         {[0, 10, 20, 30, 40, 50].map((x) => (
@@ -767,7 +838,7 @@ function LoopChart({ s }) {
           </g>
         ))}
         <rect x={L} y={T} width={pw} height={ph} fill="none" stroke="#cbd5e1" strokeWidth="1.5" />
-        <text x={L + pw / 2} y={H - 6} textAnchor="middle" {...AXIS_LABEL}>QD deformation δ (mm)</text>
+        <text x={L + pw / 2} y={H - 6} textAnchor="middle" {...AXIS_LABEL}>{s.devices === 2 ? 'Deformation of each QD, δ (mm)' : 'QD deformation δ (mm)'}</text>
         <text transform={`translate(14 ${T + ph / 2}) rotate(-90)`} textAnchor="middle" {...AXIS_LABEL}>QD force F (kN)</text>
 
         <line x1={X(D_ULS)} x2={X(D_ULS)} y1={T} y2={T + ph} stroke="#475569" strokeDasharray="3 3" />
@@ -781,8 +852,8 @@ function LoopChart({ s }) {
         <path d={path(loop(s.dev))} fill="none" stroke={BRAND} strokeWidth="2.6" strokeLinejoin="round" />
 
         <circle cx={X(lockDqd)} cy={Y(s.FbSLS)} r="6" fill={MARGIN} stroke="#fff" strokeWidth="2" />
-        {u && !u.elastic && <circle cx={X(u.dqd)} cy={Y(u.F)} r="6" fill={BRAND} stroke="#fff" strokeWidth="2" />}
-        {c && !c.elastic && <circle cx={X(c.dqd)} cy={Y(c.F)} r="6" fill="#fff" stroke={EQ} strokeWidth="2.4" />}
+        {u && !u.elastic && <circle cx={X(each(s, u.dqd))} cy={Y(u.F)} r="6" fill={BRAND} stroke="#fff" strokeWidth="2" />}
+        {c && !c.elastic && <circle cx={X(each(s, c.dqd))} cy={Y(c.F)} r="6" fill="#fff" stroke={EQ} strokeWidth="2.4" />}
       </svg>
       <Legend
         items={[
@@ -800,7 +871,8 @@ function LoopChart({ s }) {
 
 function AdrsChart({ s, input }) {
   const P = useProduct()
-  const label = (size) => labelOf(P, size)
+  const label = (size) => labelOf(P, size, s.devices)
+  const floor = isFloorSpectrum(input)
   const clipId = useId().replace(/:/g, '')
   const u = s.uls
   const c = s.cals
@@ -815,7 +887,7 @@ function AdrsChart({ s, input }) {
 
   const cap = [[0, 0]]
   for (let i = 0; i <= 80; i++) {
-    const st = s.at(D_SLIP + ((D_STOP - D_SLIP) * i) / 80)
+    const st = s.at(s.dSlip + ((s.dStop - s.dSlip) * i) / 80)
     cap.push([st.D, st.Sa])
   }
   const capMax = cap[cap.length - 1][1]
@@ -855,7 +927,7 @@ function AdrsChart({ s, input }) {
   const slsSpec = []
   for (let i = 0; i <= 500; i++) {
     const t = 0.02 + i * 0.01
-    const Sa = SP_SLS * Cs(t)
+    const Sa = spSLS(input) * Cs(t)
     const d = sd(t, Sa)
     if (d > xmax * 1.05) break
     slsSpec.push([d, Sa])
@@ -908,8 +980,8 @@ function AdrsChart({ s, input }) {
       <Legend
         items={[
           { label: `Capacity, ${label(s.size)} (estimated)`, color: BRAND },
-          { label: `SLS spectrum, 5%, R,s = ${f(input.Rs, 2)}, × S,p = ${f(SP_SLS, 2)}`, color: MARGIN, dash: '2 3' },
-          { label: `ULS spectrum, 5%, × ${spText(input)}`, color: '#94a3b8' },
+          { label: `SLS ${floor ? 'floor ' : ''}spectrum, 5%, R,s = ${f(input.Rs, 2)}${spSLS(input) === 1 ? '' : `, × S,p = ${f(spSLS(input), 2)}`}`, color: MARGIN, dash: '2 3' },
+          { label: `ULS ${floor ? 'floor ' : ''}spectrum, 5%, × ${spText(input)}`, color: '#94a3b8' },
           ...(ulsDamped ? [{ label: `ULS damped, ξ = ${pct(u.xi)}`, color: '#334155', dash: '6 3' }] : []),
           ...(calsDamped ? [{ label: `CALS damped, ξ = ${pct(c.xi)}`, color: EQ, dash: '9 3 2 3' }] : []),
           { label: 'SLS point', color: MARGIN, dot: true },
@@ -931,10 +1003,11 @@ const SOIL_LABEL = Object.fromEntries(SOIL_OPTIONS)
 
 function inputRows(inp, P) {
   const roof = isRoofBracing(inp)
-  const lab = (key) => fieldLabel(key, inp, P)
+  const lab = (key) => fieldLabel(key, inp)
   const num = (key, d) => [lab(key), f(inp[key], d)]
+  const floor = isFloorSpectrum(inp)
   const rows = [
-    ...(isRb(P) ? [] : [['Typology (methodology page 2)', TYPOLOGY_LABEL[inp.typology ?? 'T01']]]),
+    ['Typology (methodology page 2)', TYPOLOGY_LABEL[inp.typology ?? 'T01']],
     isRb(P)
       ? [NUMERIC.braceLength.label, `${f(inp.braceLength, 2)} (E,eq = ${f(200000 * rb16Factor(inp.braceLength), 0)} MPa, E,eq ÷ E = ${f(rb16Factor(inp.braceLength), 3)})`]
       : ['DonoBrace size used in the initial elastic model', inp.braceModel],
@@ -946,10 +1019,13 @@ function inputRows(inp, P) {
     [NUMERIC.pShare.label, f(inp.pShare * 100, 0)],
     num('h', 2),
     ...(roof ? [[NUMERIC.panels.label, String(inp.panels)]] : []),
+    ['QDs in each brace with QD', pairText(devicesOf(inp))],
     [NUMERIC.Z.label, String(inp.Z)],
     ['Site subsoil class', SOIL_LABEL[inp.soil] ?? inp.soil],
     [NUMERIC.R.label, String(inp.R)],
     [NUMERIC.faultD.label, String(inp.faultD)],
+    ['Demand spectrum', SPECTRUM_LABEL[floor ? 'floor' : 'site']],
+    ...(floor ? [[NUMERIC.hi.label, String(inp.hi)], [NUMERIC.hn.label, String(inp.hn)]] : []),
     num('wind', 1),
     ['S,p on the demand spectrum', `${SP_METHOD_LABEL[inp.spMethod ?? 'marriott']}: ${spText(inp)}`],
     // The S,p field is hidden and unused with the S,p = 1.0 option.
@@ -958,21 +1034,28 @@ function inputRows(inp, P) {
     [NUMERIC.lamC.label, String(inp.lamC)],
     [NUMERIC.kdm.label, String(inp.kdm)],
   ]
-  if (multiSize(P)) rows.push(['Show results for', inp.size === 'auto' ? 'Smallest size that passes' : labelOf(P, inp.size)])
+  if (multiSize(P)) rows.push(['Show results for', inp.size === 'auto' ? 'Smallest size that passes' : labelOf(P, inp.size, devicesOf(inp))])
   return rows
 }
 
 // "What the calculator reads from it", shared by the page and the summary PDF.
-function basisRows(B, inp, P) {
+function basisRows(B, inp) {
   const roof = isRoofBracing(inp)
+  const floor = isFloorSpectrum(inp)
   return [
+    ...(floor ? [
+      ['Floor spectrum C(0) = C,h(0) Z R (NZS 1170.5 cl 8.2)', `${f(ch0(inp.soil) * inp.Z * inp.R, 3)} g`],
+      [`Floor height coefficient C,Hi, h,i ${f(inp.hi, 1)} m in h,n ${f(inp.hn, 1)} m (cl 8.3)`, f(floorHeightCoeff(inp.hi, inp.hn), 3)],
+      ['Part spectral shape C,i(T,e) (cl 8.4)', f(partShape(inp.Te), 2)],
+      ['Elastic ULS floor spectrum at T,e, C,p(T,e)', `${f(B.Ce, 3)} g`],
+    ] : []),
     ...(roof ? [
       [`Γ, participation factor at the peak of the roof bracing, ${inp.panels} equal panels`, f(B.gam, 3)],
       ['Equivalent single-mass roof displacement, peak ÷ Γ', `${f(B.Dstar, 1)} mm`],
     ] : []),
     [`Load case V/W, from T,e and the ${roof ? 'single-mass ' : ''}roof displacement`, `${f(B.SaM, 3)} g`],
     ['÷ the 0.1 g applied, 1.00 when the period, seismic weight and displacement are consistent', f(B.loadRatio, 2)],
-    ...(isRb(P) ? [] : [['Period the 0.1g case implies, for comparison with T,e (Rayleigh, NZS 1170.5 cl 4.1.2.1)', `${f(B.TRay, 3)} s`]]),
+    ['Period the 0.1g case implies, for comparison with T,e (Rayleigh, NZS 1170.5 cl 4.1.2.1)', `${f(B.TRay, 3)} s`],
     ['Share of roof displacement from critical brace axial elongation, (axial elongation ÷ cos θ) ÷ roof displacement', pct(B.phi, 0)],
     ['Storey shear taken by the braces', pct(1 - B.p, 0)],
   ]
@@ -983,10 +1066,51 @@ const T06_NOTE = 'T06: the calculator treats the roof as one mass at the equival
 
 const okCell = (ok, pass = 'Pass', fail = 'Fail') => ({ text: ok ? pass : fail, tone: ok ? 'ok' : 'bad', bold: true })
 
+// The rows of the sizes table, shared by the page and the summary PDF.
+function sizeRowDefs(r) {
+  const pair = r.selected.devices === 2
+  const worst = (x, k) => f(Math.max(...x.mismatch.map((p) => p.op[k].ratio)), 2)
+  return [
+    ['T,e (s)', (x) => f(x.Te, 3)],
+    ['Locking', (x) => f(Math.max(x.lockSLS.ratio, x.lockWind.ratio), 2)],
+    ['ULS', (x) => f(x.op.uls.ratio, 2)],
+    ['CALS', (x) => f(x.op.cals.ratio, 2)],
+    ...(pair ? [['ULS, mismatched pair', (x) => worst(x, 'uls')], ['CALS, mismatched pair', (x) => worst(x, 'cals')]] : []),
+    ['μ at ULS, Δ ÷ Δ,y', (x) => (x.uls ? f(x.uls.mu, 2) : `> ${f(x.muStop, 2)}`)],
+    [isFloorSpectrum(r.input) ? 'μ,eq, part (Table 8.2)' : 'μ,eq, force-based', (x) => muEqText(equivalentMu(x, r.input))],
+    [pair ? 'δ at ULS, each QD (mm)' : 'δ at ULS (mm)', (x) => (x.uls ? f(each(x, x.uls.dqd)) : '-')],
+    [pair ? 'δ at CALS, each QD (mm)' : 'δ at CALS (mm)', (x) => (x.cals ? f(each(x, x.cals.dqd)) : 'past stop')],
+  ]
+}
+const sizeNote = (r) => `Locking, ULS and CALS are demand ÷ limit, passing at 1.00 or less.${r.selected.devices === 2 ? ' The mismatched-pair rows are the worse of LBH + nominal and nominal + UBH.' : ''} ${muNote(r.input)}`
+
+// Two QDs per brace: the pair at nominal and with mismatched bounds, for the page and the summary PDF.
+function pairRows(s) {
+  const nom = {
+    bounds: ['NOM', 'NOM'], limGov: s.limGov, Dlim: s.Dlim, xUls: [each(s, s.pts.lim.dqd), each(s, s.pts.lim.dqd)],
+    Dstop: s.Dstop, op: s.op, pass: s.op.uls.pass && s.op.cals.pass,
+  }
+  const name = (b) => b.map((x) => (x === 'NOM' ? 'nominal' : x)).join(' + ')
+  return [nom, ...(s.mismatch ?? [])].map((p) => ({
+    name: name(p.bounds), limit: p.limGov.label, Dlim: f(p.Dlim), x: `${f(p.xUls[0])} / ${f(p.xUls[1])}`,
+    uls: f(p.op.uls.ratio, 2), Dstop: f(p.Dstop), cals: f(p.op.cals.ratio, 2), pass: p.pass,
+  }))
+}
+// The basis of a brace-alone overstrength action: the action itself, or the elastic cap that limits it.
+const capBasisText = (d, P, floor) => (d.cappedC
+  ? '1.25 φN,t, (4)(c)'
+  : d.os <= d.elasticCap
+    ? (isRb(P) ? `${f(P.set.aloneOs(d.category), 2)} N,nom` : '1.3 N,t')
+    : floor ? 'elastic cap, C,p' : `elastic cap, S,p = ${d.category === 3 ? '0.9' : '1.0'}`)
+const PAIR_HEAD =['Devices', 'Governing ULS limit', 'Δ,lim mm', 'δ at Δ,lim mm', 'ULS', 'Δ,stop mm', 'CALS', '']
+const PAIR_NOTE = 'Both QDs carry the brace force. With one at a lower bound than the other, the weaker one slides first and runs ahead, so it reaches 33 mm and the hard stop while the other is short of them: the pair gives less travel at the stop and less roof displacement at the device limit. δ is each device, in the order named. ULS and CALS are demand ÷ limit at the governing limit and at the stop of the weaker device.'
+
 function summaryModel(r, P, { project, when }) {
   const rb = isRb(P)
   const bn = P.set.braceName
-  const label = (size) => labelOf(P, size)
+  const floor = isFloorSpectrum(r.input)
+  const n = r.selected.devices
+  const label = (size) => labelOf(P, size, n)
   const s = r.selected
   const u = s.uls
   const c = s.cals
@@ -1003,43 +1127,32 @@ function summaryModel(r, P, { project, when }) {
   if (r.messages.length) blocks.push({ type: 'messages', items: r.messages.map((m) => ({ level: m.level, text: m.text })) })
 
   blocks.push({ type: 'h', eyebrow: 'Inputs', text: 'Your initial model, hazard and factors' })
-  if (!rb) {
-    const t = inp.typology ?? 'T01'
-    blocks.push({
-      type: 'figure',
-      url: typologyImage(t),
-      caption: [
-        { text: TYPOLOGY_LABEL[t], bold: true },
-        { text: TYPOLOGY_DRAWING[t].caption },
-        ...(OUT_OF_SCOPE_TYPOLOGY.has(t) ? [{ text: OUT_OF_SCOPE_TEXT, tone: 'bad' }] : []),
-        { text: typologyKey(t), small: true },
-      ],
-    })
-  }
+  const t = inp.typology ?? 'T01'
+  blocks.push({
+    type: 'figure',
+    url: typologyImage(t),
+    caption: [
+      { text: TYPOLOGY_LABEL[t], bold: true },
+      { text: TYPOLOGY_DRAWING[t].caption },
+      ...(OUT_OF_SCOPE_TYPOLOGY.has(t) ? [{ text: OUT_OF_SCOPE_TEXT, tone: 'bad' }] : []),
+      { text: typologyKey(t, P), small: true },
+    ],
+  })
   blocks.push({ type: 'table', head: ['Input', 'Value'], widths: [0.62, 0.38], rows: inputRows(inp, P) })
-  if (!rb) blocks.push({ type: 'p', small: true, text: SYMMETRY_NOTE })
+  blocks.push({ type: 'p', small: true, text: SYMMETRY_NOTE })
 
   blocks.push({ type: 'h', eyebrow: 'Your model', text: 'What the calculator reads from it' })
   blocks.push({
     type: 'table',
     widths: [0.8, 0.2],
-    rows: basisRows(B, inp, P),
+    rows: basisRows(B, inp),
   })
   if (isRoofBracing(inp)) blocks.push({ type: 'p', small: true, text: T06_NOTE })
 
   if (multiSize(P)) {
     const sizes = P.set.sizes
     const w = 0.64 / sizes.length
-    const sizeRows = [
-      ['T,e (s)', (x) => f(x.Te, 3)],
-      ['Locking', (x) => f(Math.max(x.lockSLS.ratio, x.lockWind.ratio), 2)],
-      ['ULS', (x) => f(x.op.uls.ratio, 2)],
-      ['CALS', (x) => f(x.op.cals.ratio, 2)],
-      [isRb(P) ? 'μ at ULS' : 'μ at ULS, Δ ÷ Δ,y', (x) => (x.uls ? f(x.uls.mu, 2) : `> ${f(x.muStop, 2)}`)],
-      ...(isRb(P) ? [] : [['μ,eq, force-based', (x) => muEqText(equivalentMu(x, r.input))]]),
-      ['δ at ULS (mm)', (x) => (x.uls ? f(x.uls.dqd) : '-')],
-      ['δ at CALS (mm)', (x) => (x.cals ? f(x.cals.dqd) : 'past stop')],
-    ]
+    const sizeRows = sizeRowDefs(r)
     blocks.push({ type: 'h', eyebrow: 'Sizes', text: 'All sizes compared' })
     blocks.push({
       type: 'table',
@@ -1051,7 +1164,7 @@ function summaryModel(r, P, { project, when }) {
         ['Result', ...sizes.map((z) => ({ ...okCell(r.all[z].pass), ...(aloneHint(r, P, z) ? { sub: aloneHint(r, P, z) } : {}) }))],
       ],
     })
-    blocks.push({ type: 'p', small: true, text: `Locking, ULS and CALS are demand ÷ limit, passing at 1.00 or less. ${isRb(P) ? 'μ is the actual displacement ductility at the ULS performance point; Category 2 (S,p = 0.7) needs μ above 1.25.' : MU_NOTE} Sizes other than your model’s are estimated by scaling the brace stiffness; re-run your model with the size you choose. The rest of this summary is for ${label(s.size)}.` })
+    blocks.push({ type: 'p', small: true, text: `${sizeNote(r)} Sizes other than your model’s are estimated by scaling the brace stiffness; re-run your model with the size you choose. The rest of this summary is for ${label(s.size)}.` })
   }
 
   blocks.push({ type: 'h', eyebrow: 'Step 3', text: `Locking checks for ${label(s.size)}` })
@@ -1074,19 +1187,29 @@ function summaryModel(r, P, { project, when }) {
     widths: [0.3, 0.07, 0.09, 0.09, 0.09, 0.1, 0.14, 0.12],
     rows: [
       opRow('ULS, at Δ,lim', s.op.uls, 1, 'max'),
-      opRow('ULS, device at 33 mm', s.op.dev33, 1, 'max'),
+      opRow(n === 2 ? 'ULS, devices at 33 mm each' : 'ULS, device at 33 mm', s.op.dev33, 1, 'max'),
       opRow('CALS, at δ,stop', s.op.cals, inp.lamC, 'max'),
       opRow('Ductility μ > 1.25, at 1.25 Δ,y', s.op.duct, 1, 'min'),
     ],
   })
+  if (s.mismatch) {
+    blocks.push({ type: 'p', text: 'Two QDs per brace, one at each end: the pair at nominal and with mismatched bounds.' })
+    blocks.push({
+      type: 'table',
+      head: PAIR_HEAD,
+      widths: [0.17, 0.2, 0.09, 0.12, 0.08, 0.1, 0.08, 0.16],
+      rows: pairRows(s).map((p) => [p.name, p.limit, p.Dlim, p.x, p.uls, p.Dstop, p.cals, okCell(p.pass)]),
+    })
+    blocks.push({ type: 'p', small: true, text: PAIR_NOTE })
+  }
 
   blocks.push({ type: 'h', eyebrow: 'Preliminary Step 7', text: `Performance points for ${label(s.size)}` })
   const pp = (x, name) => (x
-    ? [name, f(x.D), f(x.dqd), f(x.F), f(x.Sa, 3), f(x.T, 3), pct(x.xi)]
+    ? [name, f(x.D), f(each(s, x.dqd)), f(x.F), f(x.Sa, 3), f(x.T, 3), pct(x.xi)]
     : [name, { text: 'Past the hard stop', tone: 'bad' }, '', '', '', '', ''])
   blocks.push({
     type: 'table',
-    head: ['Performance point', 'Δ mm', 'δ mm', 'Brace kN', 'V/W', 'T,eff s', 'ξ,eff'],
+    head: ['Performance point', 'Δ mm', n === 2 ? 'δ each mm' : 'δ mm', 'Brace kN', 'V/W', 'T,eff s', 'ξ,eff'],
     widths: [0.28, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12],
     rows: [
       pp(s.sls, s.sls.locked ? 'SLS (QD locked)' : 'SLS (QD slipping)'),
@@ -1130,7 +1253,7 @@ function summaryModel(r, P, { project, when }) {
   blocks.push({ type: 'p', small: true, text: `F,max for capacity design is the UBH force at 50 mm: ${f(s.cap.Fmax)} kN (${f(s.cap.Fmax * B.c)} kN along the direction of loading). End connections: ${rb ? `1.25 N,nom = ${f(s.cap.os)} kN` : `optional DonoBrace overstrength ${f(s.cap.os)} kN`}.${dUlt !== undefined ? ` The QD65 product data gives F,ult at ${dUlt} mm; the loading line continues straight to the stop.` : ''}` })
 
   blocks.push({ type: 'h', eyebrow: 'Comparison', text: `The same line with ${bn} alone` })
-  const capBasis = (d) => (d.cappedC ? '1.25 φN,t, (4)(c)' : d.os <= d.elasticCap ? (rb ? `${f(P.set.aloneOs(d.category), 2)} N,nom` : '1.3 N,t') : `elastic cap, S,p = ${d.category === 3 ? '0.9' : '1.0'}`)
+  const capBasis = (d) => capBasisText(d, P, floor)
   const dbCals = (d) => (P.set.aloneCalsLimit === null
     ? `${f(d.Dcals)} mm`
     : { text: `${f(d.Dcals)} mm`, sub: `${f(d.calsStress, 0)} of ${P.set.aloneCalsLimit} MPa`, tone: d.okCals ? undefined : 'bad' })
@@ -1142,16 +1265,18 @@ function summaryModel(r, P, { project, when }) {
     rows: [
       ['ULS brace force', u ? `${f(u.F)} kN` : '-', { text: `${f(db4.Nstar)} kN`, sub: `of φN,t ${f(db4.phiNt)}`, tone: db4.okUls ? undefined : 'bad' }, { text: `${f(db3.Nstar)} kN`, sub: `of φN,t ${f(db3.phiNt)}`, tone: db3.okUls ? undefined : 'bad' }],
       ['ULS base shear coefficient V/W', u ? f(u.Sa, 3) : '-', { text: f(db4.Vs, 3), sub: `C,s ${f(db4.Cs, 1)} × C,d ${f(db4.V, 3)}` }, { text: f(db3.Vs, 3), sub: `C,s ${f(db3.Cs, 1)} × C,d ${f(db3.V, 3)}` }],
-      ['Load path (method basis)', { text: `${f(s.cap.Fmax)} kN`, sub: 'F,max' }, { text: `${f(db4.Nconn)} kN`, sub: 'elastic, S,p = 1.0' }, { text: `${f(db3.Nconn)} kN`, sub: capBasis(db3) }],
+      ['Load path (method basis)', { text: `${f(s.cap.Fmax)} kN`, sub: 'F,max' }, { text: `${f(db4.Nconn)} kN`, sub: floor ? 'elastic, C,p' : 'elastic, S,p = 1.0' }, { text: `${f(db3.Nconn)} kN`, sub: capBasis(db3) }],
       ['End connections (overstrength)', rb ? { text: `${f(s.cap.os)} kN`, sub: '1.25 N,nom' } : `${f(s.cap.os)} kN`, { text: `${f(db4.osCapped)} kN`, sub: capBasis(db4) }, { text: `${f(db3.osCapped)} kN`, sub: capBasis(db3) }],
       ['ULS drift with k,dm', { text: u ? pct(u.driftKdm / 100, 2) : '-', sub: `limit ${DRIFT_LIMIT}%` }, ...[db4, db3].map((d) => ({ text: pct(d.driftKdm / 100, 2), sub: `limit ${DRIFT_LIMIT}%`, tone: d.okDrift ? undefined : 'bad' }))],
       ['SLS drift', pct(s.sls.Dpeak / (inp.h * 1000), 2), pct(db4.driftSls / 100, 2), pct(db3.driftSls / 100, 2)],
       ['P-delta analysis (NZS 1170.5)', s.pdelta ? { text: `θ ${f(s.pdelta.theta, 3)}`, sub: pdText(s.pdelta) } : '-', ...[db4, db3].map((d) => ({ text: `θ ${f(d.pdelta.theta, 3)}`, sub: pdText(d.pdelta) }))],
-      ['CALS', c ? { text: `${f(c.D)} mm`, sub: `δ ${f(c.dqd)} of 50 mm` } : 'past stop', dbCals(db4), dbCals(db3)],
+      ['CALS', c ? { text: `${f(c.D)} mm`, sub: `δ ${f(each(s, c.dqd))} of 50 mm${n === 2 ? ' each' : ''}` } : 'past stop', dbCals(db4), dbCals(db3)],
       ['Result', okCell(s.pass), okCell(db4.ok), okCell(db3.ok)],
     ],
   })
-  blocks.push({ type: 'p', small: true, text: `Both ${bn}-only designs use S,p = 0.9 to NZS 3404. Category 4 is elastic (μ = 1.0, C,s = 1.0). Category 3 is nominally ductile (μ = 1.25, design action ÷ k,μ = ${f(db3.kmu, 2)}, C,s = 1.1 for a 1 to 2 storey tension-braced frame, NZS 3404 cl 12.12.6.3.2). Overstrength actions are ${rb ? 'φ,oms × N,nom (Holmes Solutions 2024, Table 4)' : '1.3 N,t'}, capped at the elastic response per NZS 3404 cl 12.9.1.2.2(4)(b) and (c).` })
+  blocks.push({ type: 'p', small: true, text: floor
+    ? `Both ${bn}-only designs are parts on the floor spectrum (NZS 1170.5 cl 8.5): C,d = C,p(T,F) × C,ph, with no S,p, k,μ or minimum. Category 4 is elastic (μ = 1.0, C,ph = 1.0, C,s = 1.0). Category 3 is nominally ductile (μ = 1.25, C,ph = 0.85 from Table 8.2, C,s = 1.1 for a 1 to 2 storey tension-braced frame, NZS 3404 cl 12.12.6.3.2). Overstrength actions are ${rb ? 'φ,oms × N,nom (Holmes Solutions 2024, Table 4)' : '1.3 N,t'}, capped at the elastic response C,p(T,F) per NZS 3404 cl 12.9.1.2.2(4)(b) and (c).`
+    : `Both ${bn}-only designs use S,p = 0.9 to NZS 3404. Category 4 is elastic (μ = 1.0, C,s = 1.0). Category 3 is nominally ductile (μ = 1.25, design action ÷ k,μ = ${f(db3.kmu, 2)}, C,s = 1.1 for a 1 to 2 storey tension-braced frame, NZS 3404 cl 12.12.6.3.2). Overstrength actions are ${rb ? 'φ,oms × N,nom (Holmes Solutions 2024, Table 4)' : '1.3 N,t'}, capped at the elastic response per NZS 3404 cl 12.9.1.2.2(4)(b) and (c).` })
 
   const date = when.toLocaleDateString('en-NZ', { day: 'numeric', month: 'long', year: 'numeric' })
   const time = when.toLocaleTimeString('en-NZ', { hour: 'numeric', minute: '2-digit' })
@@ -1191,16 +1316,7 @@ function SizeTable({ r }) {
   const P = useProduct()
   const SIZES = P.set.sizes
   const sel = r.selected.size
-  const rows = [
-    ['T,e (s)', (x) => f(x.Te, 3)],
-    ['Locking', (x) => f(Math.max(x.lockSLS.ratio, x.lockWind.ratio), 2)],
-    ['ULS', (x) => f(x.op.uls.ratio, 2)],
-    ['CALS', (x) => f(x.op.cals.ratio, 2)],
-    [isRb(P) ? 'μ at ULS' : 'μ at ULS, Δ ÷ Δ,y', (x) => (x.uls ? f(x.uls.mu, 2) : `> ${f(x.muStop, 2)}`)],
-    ...(isRb(P) ? [] : [['μ,eq, force-based', (x) => muEqText(equivalentMu(x, r.input))]]),
-    ['δ at ULS (mm)', (x) => (x.uls ? f(x.uls.dqd) : '-')],
-    ['δ at CALS (mm)', (x) => (x.cals ? f(x.cals.dqd) : 'past stop')],
-  ]
+  const rows = sizeRowDefs(r)
   const tint = (size) => (size === sel ? 'bg-[#eef1f3]' : '')
   return (
     <div className="mt-5 overflow-x-auto rounded-xl border border-slate-200">
@@ -1211,7 +1327,7 @@ function SizeTable({ r }) {
             {SIZES.map((size) => (
               <th key={size} className={`px-2 sm:px-3 py-2 text-right align-bottom ${size === sel ? 'bg-[#0f4c6e]' : ''}`}>
                 <span className="block font-black text-xs whitespace-nowrap">
-                  {size}<span className="hidden sm:inline"> + </span><br className="sm:hidden" />{P.set.qd[size].brace}
+                  {r.selected.devices === 2 && '2 × '}{size}<span className="hidden sm:inline"> + </span><br className="sm:hidden" />{P.set.qd[size].brace}
                 </span>
                 <span className="block text-[0.6rem] sm:text-[0.68rem] font-bold uppercase tracking-wide opacity-80 whitespace-nowrap">
                   {size === r.modelSize ? (
@@ -1248,26 +1364,28 @@ function SizeTable({ r }) {
 
 // The pass / fail headline, shared by the page and the summary PDF.
 function headline(r, P) {
-  const label = (size) => labelOf(P, size)
   const s = r.selected
+  const label = (size) => labelOf(P, size, s.devices)
   const auto = r.input.size === 'auto' && multiSize(P)
+  const checks = `the Step 3 locking checks and the Step 4 one-point checks${s.devices === 2 ? ', with the pair at nominal and mismatched bounds' : ''}`
   let big
   let sub
   if (auto && r.recommended) {
     big = `${label(r.recommended)} passes`
-    sub = 'Smallest size that passes the Step 3 locking checks and the Step 4 one-point checks.'
+    sub = `Smallest size that passes ${checks}.`
   } else if (auto) {
     big = 'No standard QD size passes'
-    sub = 'Showing QD280 + DB25. See the size table and messages below.'
+    sub = `Showing ${label(s.size)}. See the size table and messages below.`
   } else if (s.pass) {
     big = `${label(s.size)} passes`
-    sub = 'Passes the Step 3 locking checks and the Step 4 one-point checks.'
+    sub = `Passes ${checks}.`
   } else {
     const failed = []
     if (!s.passLock) failed.push('locking')
     if (!s.op.uls.pass) failed.push('ULS')
     if (!s.op.cals.pass) failed.push('CALS')
     if (!s.op.duct.pass) failed.push('ductility')
+    if (s.mismatch?.some((p) => !p.pass)) failed.push('mismatched pair')
     big = `${label(s.size)} fails`
     sub = `Fails the ${failed.join(', ')} check${failed.length > 1 ? 's' : ''}.${
       !multiSize(P) ? '' : r.recommended ? ` ${label(r.recommended)} is the smallest size that passes.` : ' No standard QD size passes.'
@@ -1283,14 +1401,13 @@ function summaryStats(r, P) {
   const c = s.cals
   const db = r.donoBrace
   const okText = (d) => (d.ok ? 'passes' : 'fails')
+  const q = equivalentMu(s, r.input)
+  const pair = s.devices === 2
   return [
-    { k: 'QD travel at ULS', v: u ? f(u.dqd) : '-', unit: 'of 33 mm' },
-    { k: 'QD travel at CALS', v: c ? f(c.dqd) : 'past stop', unit: c ? 'of 50 mm' : '' },
-    { k: isRb(P) ? 'Ductility μ at ULS' : 'Displacement ductility μ at ULS', v: u ? f(u.mu, 2) : '-', unit: isRb(P) ? '' : 'Δ ÷ Δ,y' },
-    ...(isRb(P) ? [] : [(() => {
-      const q = equivalentMu(s, r.input)
-      return { k: 'Equivalent ductility μ,eq', v: muEqText(q), unit: q ? `force-based, S,p ${q.Sp}` : '' }
-    })()]),
+    { k: pair ? 'Travel of each QD at ULS' : 'QD travel at ULS', v: u ? f(each(s, u.dqd)) : '-', unit: 'of 33 mm' },
+    { k: pair ? 'Travel of each QD at CALS' : 'QD travel at CALS', v: c ? f(each(s, c.dqd)) : 'past stop', unit: c ? 'of 50 mm' : '' },
+    { k: 'Displacement ductility μ at ULS', v: u ? f(u.mu, 2) : '-', unit: 'Δ ÷ Δ,y' },
+    { k: 'Equivalent ductility μ,eq', v: muEqText(q), unit: muEqBasis(q) },
     { k: 'Brace force at ULS', v: u ? f(u.F) : '-', unit: 'kN' },
     isRb(P)
       ? { k: `${db.brace} alone, Cat 4 / Cat 3`, v: `${okText(db)} / ${okText(r.donoBraceCat3)}`, unit: '' }
@@ -1307,7 +1424,7 @@ const sizingOnlyText = (P) => (isRb(P)
 // Shown in place of the results while any input is blank.
 function Waiting({ form, pending }) {
   const P = useProduct()
-  const roof = !isRb(P) && isRoofBracing(form)
+  const roof = isRoofBracing(form)
   return (
     <div className="bg-slate-50 border border-slate-100 rounded-2xl p-5 sm:p-6">
       <p className="text-lg font-black tracking-tight text-slate-900">
@@ -1315,11 +1432,13 @@ function Waiting({ form, pending }) {
       </p>
       <p className="text-sm text-slate-500 mt-3 mb-1">Still needed:</p>
       <ul className="list-disc pl-5 text-sm text-slate-700 space-y-0.5">
-        {pending.map((k) => <li key={k}>{fieldLabel(k, form, P)}</li>)}
+        {pending.map((k) => <li key={k}>{fieldLabel(k, form)}</li>)}
       </ul>
       {roof && (
         <p className="text-sm text-slate-500 leading-relaxed mt-3">
-          The worked example is a T01 wall bay, so selecting T06 clears its building values. Load worked example puts them back.
+          {isRb(P)
+            ? 'The example is wall bracing, so selecting T06 clears its building values. Load example puts them back.'
+            : 'The worked example is a T01 wall bay, so selecting T06 clears its building values. Load worked example puts them back.'}
         </p>
       )}
     </div>
@@ -1353,7 +1472,7 @@ function Summary({ r }) {
 
       <SizeTable r={r} />
       <Note>
-        Locking, ULS and CALS are demand ÷ limit, passing at 1.00 or less. {isRb(P) ? 'μ is the actual displacement ductility at the ULS performance point, Δ,PP ÷ Δ,y; Category 2 (S,p = 0.7) needs μ above 1.25.' : MU_NOTE}{multiSize(P) && <> Sizes other than your model&rsquo;s are estimated by scaling the brace stiffness; re-run your model with the size you choose.</>}
+        {sizeNote(r)}{multiSize(P) && <> Sizes other than your model&rsquo;s are estimated by scaling the brace stiffness; re-run your model with the size you choose.</>}
       </Note>
     </div>
   )
@@ -1378,7 +1497,7 @@ function ModelBasis({ B, input }) {
     <section>
       <StepHead eyebrow="Your model" title="What the calculator reads from it" />
       <Table>
-        {basisRows(B, input, P).map(([k, v]) => <tr key={k}><Td>{k}</Td><Num>{v}</Num></tr>)}
+        {basisRows(B, input).map(([k, v]) => <tr key={k}><Td>{k}</Td><Num>{v}</Num></tr>)}
       </Table>
       {isRoofBracing(input) && <Note>{T06_NOTE}</Note>}
     </section>
@@ -1400,6 +1519,7 @@ function DeviceSection({ s, B }) {
       <StepHead eyebrow="Device" title={`${s.size} hysteresis, full loop to the hard stop`} />
       <p className="text-base text-slate-500 leading-relaxed mb-4">
         The dots show where the SLS, ULS and CALS points sit on the loop, the same points as on the ADRS below. The green dot is the Step 3 SLS locking-check force, {f(s.FbSLS)} kN: the larger of the SLS brace forces at T,e and at the full-bar-area period, which should stay below the LBH slip force. The SLS point on the ADRS below is the displacement demand at T,e. ULS travel is limited to 33 mm; at CALS the QD may travel to its hard stop at 50 mm.
+        {s.devices === 2 && ' With two QDs per brace, both carry the brace force, so the loop and the dots are for each device, and the brace travels twice as far.'}
       </p>
       <div className="grid gap-5">
         <div className="max-w-2xl"><LoopChart s={s} /></div>
@@ -1440,8 +1560,9 @@ function DeviceSection({ s, B }) {
 
 function ChecksSection({ s, input }) {
   const P = useProduct()
-  const label = (size) => labelOf(P, size)
+  const label = (size) => labelOf(P, size, s.devices)
   const u = s.uls
+  const q = equivalentMu(s, input)
   const opRow = (name, op, lam, cmp) => (
     <tr key={name}>
       <Td>{name}</Td>
@@ -1485,13 +1606,33 @@ function ChecksSection({ s, input }) {
       </p>
       <Table head={['Check', 'λ', 'Δ mm', 'T s', 'ξ', 'S,d mm', 'Limit', '']}>
         {opRow('ULS, at Δ,lim', s.op.uls, 1, '≤')}
-        {opRow('ULS, device at 33 mm', s.op.dev33, 1, '≤')}
+        {opRow(s.devices === 2 ? 'ULS, devices at 33 mm each' : 'ULS, device at 33 mm', s.op.dev33, 1, '≤')}
         {opRow('CALS, at δ,stop', s.op.cals, input.lamC, '≤')}
         {opRow('Ductility μ > 1.25, at 1.25 Δ,y', s.op.duct, 1, '≥')}
       </Table>
       <Note>
-        The ductility check confirms μ above 1.25 from one spectrum reading. The actual {isRb(P) ? 'ductility' : 'displacement ductility'} at the ULS performance point is {u ? `μ = ${f(u.mu, 2)}` : 'not available'}{!isRb(P) && u ? `; the equivalent ductility for a force-based check is μ,eq = ${muEqText(equivalentMu(s, input))}` : ''}.
+        The ductility check confirms μ above 1.25 from one spectrum reading. The actual displacement ductility at the ULS performance point is {u ? `μ = ${f(u.mu, 2)}` : 'not available'}{u ? `; the equivalent ductility ${q?.floor ? 'for a part, through C,ph,' : 'for a force-based check'} is μ,eq = ${muEqText(q)}${q?.floor ? ` (C,ph,eq = ${f(q.Cph, 2)})` : ''}` : ''}.
       </Note>
+      {s.mismatch && (
+        <>
+          <h3 className="text-lg font-black tracking-tight text-slate-900 mt-6 mb-2">Two QDs per brace: nominal and mismatched bounds</h3>
+          <Table head={PAIR_HEAD} minWidth="40rem">
+            {pairRows(s).map((p) => (
+              <tr key={p.name}>
+                <Td>{p.name}</Td>
+                <Td>{p.limit}</Td>
+                <Num>{p.Dlim}</Num>
+                <Num>{p.x}</Num>
+                <Num>{p.uls}</Num>
+                <Num>{p.Dstop}</Num>
+                <Num>{p.cals}</Num>
+                <Td className="text-right"><Chip ok={p.pass} /></Td>
+              </tr>
+            ))}
+          </Table>
+          <Note>{PAIR_NOTE}</Note>
+        </>
+      )}
       </section>
       <section>
         <StepHead eyebrow="Preliminary Step 7" title={`SLS, ULS and CALS performance points for ${label(s.size)}`} />
@@ -1511,11 +1652,13 @@ function Basis({ value, basis }) {
   )
 }
 
-function ComparisonSection({ s, db4, db3, h }) {
+function ComparisonSection({ s, db4, db3, input }) {
   const P = useProduct()
   const rb = isRb(P)
   const bn = P.set.braceName
-  const label = (size) => labelOf(P, size)
+  const floor = isFloorSpectrum(input)
+  const h = input.h
+  const label = (size) => labelOf(P, size, s.devices)
   const u = s.uls
   const c = s.cals
   const dbCals = (d) =>
@@ -1529,18 +1672,16 @@ function ComparisonSection({ s, db4, db3, h }) {
   const failList = (d) => [!d.okUls && 'ULS strength', !d.okCals && 'CALS stress', !d.okDrift && 'drift'].filter(Boolean).join(', ')
   const fails = (d) => (d.ok ? '' : rb ? ` ${d.brace} alone fails as Category ${d.category} (${failList(d)}).` : ` Even DB25 fails as Category ${d.category} (${failList(d)}).`)
   const pdText = (pd) => (pd.exempt ? `not required, cl 6.5.2(${pd.exempt})` : 'required, cl 6.5.2')
-  const osText = (d) => (rb ? `${f(P.set.aloneOs(d.category), 2)} N,nom` : '1.3 N,t')
-  const capBasis = (d) =>
-    d.cappedC ? '1.25 φN,t, (4)(c)' : d.os <= d.elasticCap ? osText(d) : `elastic cap, S,p = ${d.category === 3 ? '0.9' : '1.0'}`
+  const capBasis = (d) => capBasisText(d, P, floor)
   return (
     <section>
       <StepHead eyebrow="Comparison" title={`The same line with ${bn} alone`} />
-      <p className="text-base text-slate-500 leading-relaxed mb-2">Two {bn}-only designs of the same line to NZS 3404:</p>
+      <p className="text-base text-slate-500 leading-relaxed mb-2">Two {bn}-only designs of the same line to NZS 3404{floor ? ', as parts on the floor spectrum (NZS 1170.5 cl 8.5)' : ''}:</p>
       <ul className="list-disc pl-5 space-y-1.5 text-base text-slate-500 leading-relaxed mb-4">
-        <li><strong className="text-slate-700">Both:</strong> S,p = 0.9, {rb ? 'period from the full modulus E, displacements from E,eq' : 'period from the full bar area, displacements from the SRF stiffness'}.</li>
-        <li><strong className="text-slate-700">Category 4</strong> (elastic, μ = 1.0){rb ? '' : ': the DonoBrace method'}. C,s = 1.0.</li>
+        <li><strong className="text-slate-700">Both:</strong> {floor ? 'C,d = C,p(T,F) × C,ph, with no S,p, k,μ or minimum' : 'S,p = 0.9'}, {rb ? 'period from the full modulus E, displacements from E,eq' : 'period from the full bar area, displacements from the SRF stiffness'}.</li>
+        <li><strong className="text-slate-700">Category 4</strong> (elastic, μ = 1.0){rb ? '' : ': the DonoBrace method'}.{floor ? ' C,ph = 1.0.' : ''} C,s = 1.0.</li>
         <li>
-          <strong className="text-slate-700">Category 3</strong> (nominally ductile, μ = 1.25, NZS 3404 Table 12.2.4): design action ÷ k,μ = {f(db3.kmu, 2)} (NZS 1170.5 cl 5.2.1.1), elastic displacement × μ (cl 7.2.1.1), and strength × C,s = 1.1 for a 1 to 2 storey tension-braced frame (NZS 3404 cl 12.12.6.3.2).
+          <strong className="text-slate-700">Category 3</strong> (nominally ductile, μ = 1.25, NZS 3404 Table 12.2.4): {floor ? 'C,ph = 0.85 (NZS 1170.5 Table 8.2)' : <>design action ÷ k,μ = {f(db3.kmu, 2)} (NZS 1170.5 cl 5.2.1.1)</>}, elastic displacement × μ (cl 7.2.1.1), and strength × C,s = 1.1 for a 1 to 2 storey tension-braced frame (NZS 3404 cl 12.12.6.3.2).
         </li>
         {rb ? (
           <li>
@@ -1575,7 +1716,7 @@ function ComparisonSection({ s, db4, db3, h }) {
         <tr>
           <Td>Load path (method basis)</Td>
           <Num><Basis value={`${f(s.cap.Fmax)} kN`} basis="F,max" /></Num>
-          <Num><Basis value={`${f(db4.Nconn)} kN`} basis="elastic, S,p = 1.0" /></Num>
+          <Num><Basis value={`${f(db4.Nconn)} kN`} basis={floor ? 'elastic, C,p' : 'elastic, S,p = 1.0'} /></Num>
           <Num><Basis value={`${f(db3.Nconn)} kN`} basis={capBasis(db3)} /></Num>
         </tr>
         <tr>
@@ -1606,7 +1747,7 @@ function ComparisonSection({ s, db4, db3, h }) {
         </tr>
         <tr>
           <Td>CALS</Td>
-          <Num>{c ? <Basis value={`${f(c.D)} mm`} basis={`δ ${f(c.dqd)} of 50 mm`} /> : 'past stop'}</Num>
+          <Num>{c ? <Basis value={`${f(c.D)} mm`} basis={`δ ${f(each(s, c.dqd))} of 50 mm${s.devices === 2 ? ' each' : ''}`} /> : 'past stop'}</Num>
           <Num>{dbCals(db4)}</Num>
           <Num>{dbCals(db3)}</Num>
         </tr>
@@ -1615,6 +1756,7 @@ function ComparisonSection({ s, db4, db3, h }) {
         {rb
           ? 'ReidBrace overstrength actions are φ,oms × N,nom, with φ,oms = 1.0 for Category 4 and 1.25 for Category 3 (Holmes Solutions 2024, Table 4), capped at the elastic response (NZS 3404 cl 12.9.1.2.2(4)(b); for Category 4 the S,p = 1.0 elastic actions of cl 12.9.1.2.2(2) are the upper limit). Where the cap governs a Category 3 connection, cl 12.9.1.2.2(4)(c) then sets it at 1.25 × the brace design capacity, 1.25 φN,t, which assumes bolted, pinned or fillet-welded connections. The QD column’s end connections use 1.25 N,nom.'
           : 'DonoBrace overstrength actions are 1.3 N,t, capped at the elastic response (NZS 3404 cl 12.9.1.2.2(4)(b); for Category 4 the S,p = 1.0 elastic actions of cl 12.9.1.2.2(2) are the upper limit). Where the cap governs a Category 3 connection, cl 12.9.1.2.2(4)(c) then sets it at 1.25 × the brace design capacity, 1.25 φN,t, which assumes bolted, pinned or fillet-welded connections.'}
+        {floor && ' On the floor spectrum the elastic response is the part force C,p(T,F) with C,ph = 1.0 and no S,p.'}
       </Note>
     </section>
   )
@@ -1623,6 +1765,8 @@ function ComparisonSection({ s, db4, db3, h }) {
 // The working, grouped by what each step does, in the methodology's Appendix A notation.
 function workingEquations(P, input) {
   const roof = isRoofBracing(input)
+  const pair = devicesOf(input) === 2
+  const floor = isFloorSpectrum(input)
   return [
     ['From your model, the 0.1g case', [
       ['K/W = (2π ÷ T,e)² ÷ g', 'Stiffness per unit seismic weight.'],
@@ -1644,6 +1788,17 @@ function workingEquations(P, input) {
     ...(roof ? [['T06 roof bracing', [
       ['Δ* = Δ,0.1 ÷ Γ', 'Equivalent single-mass displacement, used for K/W and S,a,0.1.'],
       ['Δ,peak = F (f ÷ cos θ + Δ,o) + δ ÷ cos θ', 'Peak of the roof, used for drift; f and Δ,o from the peak values.'],
+    ]]] : []),
+    ...(pair ? [['Two QDs per brace', [
+      ['δ = δ,1 + δ,2', 'Both devices carry F, so the travel in the backbone and the damping is the sum of the two: twice one device at nominal.'],
+      ['A(δ) = A,1(δ,1) + A,2(δ,2)', 'Loop area of the pair; twice one device at nominal.'],
+      ['δ,i(F) on each device’s own loading line', 'Mismatched bounds: at the shared force the weaker device is further along, and the limits are where it reaches 33 mm and 50 mm.'],
+    ]]] : []),
+    ...(floor ? [['Floor spectrum (NZS 1170.5 Section 8)', [
+      ['C(T) = C(0) × C,Hi × C,i(T)', 'Replaces the site spectrum in the demand above: C(0) = C,h(0) Z R, C,Hi = min(1 + h,i ÷ 6, 1 + 10 h,i ÷ h,n, 3.0), C,i = 2.0 to 0.75 s, 2 (1.75 − T) to 1.5 s, then 0.5.'],
+      [`C(T) ≤ ${f(FPH_CAP, 1)} g`, 'F,ph ≤ 3.6 W,p (cl 8.5.1); CALS takes λ × the capped spectrum.'],
+      ['No C,ph', 'The QD ductility is in the damping η(ξ), so the part response factor is not applied as well.'],
+      ['No S,p at SLS', 'The SLS demand on the floor spectrum is not reduced by S,p; ULS and CALS keep the S,p factor of the option chosen.'],
     ]]] : []),
   ]
 }
@@ -1677,7 +1832,7 @@ function PerformancePoints({ s, input }) {
       <tr key={name}>
         <Td>{name}</Td>
         <Num>{f(x.D)}</Num>
-        <Num>{f(x.dqd)}</Num>
+        <Num>{f(each(s, x.dqd))}</Num>
         <Num>{f(x.F)}</Num>
         <Num>{f(x.Sa, 3)}</Num>
         <Num>{f(x.T, 3)}</Num>
@@ -1698,7 +1853,7 @@ function PerformancePoints({ s, input }) {
       <div className="max-w-3xl">
         <AdrsChart s={s} input={input} />
       </div>
-      <Table className="mt-5" head={['Performance point', 'Δ mm', 'δ mm', 'Brace kN', 'V/W', 'T,eff s', 'ξ,eff']}>
+      <Table className="mt-5" head={['Performance point', 'Δ mm', s.devices === 2 ? 'δ each mm' : 'δ mm', 'Brace kN', 'V/W', 'T,eff s', 'ξ,eff']}>
         {pp(s.sls, s.sls.locked ? 'SLS (QD locked)' : 'SLS (QD slipping)')}
         {pp(u, 'ULS')}
         {pp(c, `CALS (λ = ${f(input.lamC, 2)})`)}
@@ -1714,11 +1869,12 @@ function PerformancePoints({ s, input }) {
 
 function Working({ s, input }) {
   const P = useProduct()
-  const label = (size) => labelOf(P, size)
+  const label = (size) => labelOf(P, size, s.devices)
+  const pair = s.devices === 2
   const bb = (name, st) => (
     <tr key={name}>
       <Td>{name}</Td>
-      <Num>{f(st.dqd)}</Num>
+      <Num>{f(each(s, st.dqd))}</Num>
       <Num>{f(st.F)}</Num>
       <Num>{f(st.D)}</Num>
       <Num>{f(st.Sa, 3)}</Num>
@@ -1736,13 +1892,13 @@ function Working({ s, input }) {
 
       <div className="mt-4 pl-4 md:pl-5 border-l-2 border-slate-200 space-y-5">
         <p className="text-base text-slate-500 leading-relaxed">
-          Estimated backbone for {label(s.size)}. The capacity curve is built from your model: its elastic part scales with brace force, QD travel adds δ ÷ cos θ, and the base shear coefficient follows the brace force.
+          Estimated backbone for {label(s.size)}. The capacity curve is built from your model: its elastic part scales with brace force, QD travel adds {pair ? 'the travel of both devices' : 'δ'} ÷ cos θ, and the base shear coefficient follows the brace force.
         </p>
-        <Table head={['Backbone point', 'δ mm', 'F kN', 'Δ mm', 'V/W']}>
+        <Table head={['Backbone point', pair ? 'δ each mm' : 'δ mm', 'F kN', 'Δ mm', 'V/W']}>
           {bb('Activation, Δ,y', s.pts.y)}
           {bb('1.25 Δ,y', s.pts.y125)}
           {bb('Governing ULS limit, Δ,lim', s.pts.lim)}
-          {bb('Device limit, δ = 33 mm', s.pts.d33)}
+          {bb(pair ? 'Device limit, δ = 33 mm each' : 'Device limit, δ = 33 mm', s.pts.d33)}
           {bb('Hard stop, Δ,stop', s.pts.stop)}
         </Table>
         <Equations groups={workingEquations(P, input)} />
@@ -1804,9 +1960,11 @@ function Calculator({ P }) {
     // Selecting T06 clears the worked example's building values (and leaves panels blank) so the engineer enters
     // their own; anything they have already typed is kept.
     if (key === 'typology' && value === 'T06' && form.typology !== 'T06') {
-      for (const k of T06_CLEARS) if (!edited.current.has(k)) next[k] = ''
+      for (const k of T06_CLEARS) if (k in form && !edited.current.has(k)) next[k] = ''
     }
     recalc(next)
+    if (key === 'devices') track('qd_sizing_devices_change', { devices: value })
+    if (key === 'spectrum') track('qd_sizing_spectrum_change', { spectrum: value })
   }
 
   function onSize(size) {
@@ -1927,7 +2085,7 @@ function Calculator({ P }) {
               <ModelBasis B={result.basis} input={result.input} />
               <DeviceSection s={s} B={result.basis} />
               <ChecksSection s={s} input={result.input} />
-              <ComparisonSection s={s} db4={result.donoBrace} db3={result.donoBraceCat3} h={result.input.h} />
+              <ComparisonSection s={s} db4={result.donoBrace} db3={result.donoBraceCat3} input={result.input} />
               <Working s={s} input={result.input} />
             </>
           )}
